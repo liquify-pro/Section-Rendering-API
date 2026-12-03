@@ -6,18 +6,21 @@
  * (dispatched on `document`, all bubbling) and the `li-render-*` attributes.
  * See README.md for the full attribute and event reference.
  *
- * @version 2.0.0
+ * @version 2.3.0
  */
 (() => {
   'use strict';
 
-  const VERSION = '2.1.0';
+  const VERSION = '2.3.0';
 
   const config = {
     debug: false,
     morph: false,
     inputDebounce: 300,
     cacheLimit: 50,
+    // Restore the reading position when a shopper returns to an accumulated
+    // load-more view (see the ScrollRestore module).
+    restoreScroll: true,
     // Params that survive a "clear all filters" action (keeps the search term).
     reservedParams: ['q', 'type', 'options[prefix]', 'options[unavailable_products]'],
   };
@@ -51,6 +54,10 @@
   const emit = (name, detail = {}) => {
     document.dispatchEvent(new CustomEvent(name, { detail, bubbles: true, cancelable: false }));
   };
+
+  // Change the address without touching history.state — the scroll-restore key
+  // lives there and has to survive every filter/paginate URL rewrite.
+  const replaceUrl = (url) => history.replaceState(history.state, '', url);
 
   /* --- Text/attribute sync (li-render-source → li-render-target) ---- *
    * Copies named values out of a rendered response into live elements
@@ -333,7 +340,7 @@
       liquiflowRenderer.state.filters[instance.sectionId] = Object.fromEntries(filters.entries());
 
       const pathname = window.location.pathname;
-      history.replaceState(null, '', pathname + (filters.toString() ? `?${filters}` : ''));
+      replaceUrl(pathname + (filters.toString() ? `?${filters}` : ''));
 
       if (!render) return;
 
@@ -684,12 +691,33 @@
       let last = null;
       while (wrapper.__paginateBuffer.length < want && !wrapper.__paginateDone) {
         const result = await this.fetchPage(wrapper, wrapper.__paginatePage);
+        // A page without items lies past the end (the theme kept rendering the
+        // button). It must not count as loaded: the address bar is synced from
+        // this counter, and a reload on that address renders an empty list.
+        if (!result.items.length) {
+          wrapper.__paginateDone = true;
+          this.buffered(wrapper, []);
+          break;
+        }
         wrapper.__paginatePage += 1;
         last = result;
-        result.items.forEach((item) => wrapper.__paginateBuffer.push(document.importNode(item, true)));
-        if (!result.items.length || this.sourceExhausted(result.newWrapper)) wrapper.__paginateDone = true;
+        const items = result.items.map((item) => document.importNode(item, true));
+        wrapper.__paginateBuffer.push(...items);
+        if (this.sourceExhausted(result.newWrapper)) wrapper.__paginateDone = true;
+        this.buffered(wrapper, items);
       }
       return last;
+    },
+
+    // Synchronous, so listeners can reorder the buffer or take items out of it
+    // before the loop above checks whether a full batch is left.
+    buffered(wrapper, items) {
+      emit('liquiflow:paginate-buffered', {
+        wrapper,
+        items,
+        buffer: wrapper.__paginateBuffer,
+        done: wrapper.__paginateDone,
+      });
     },
 
     // Move up to `count` buffered items into the list.
@@ -721,6 +749,57 @@
       return { added, url: last?.url, doc: last?.doc, newWrapper: last?.newWrapper, complete };
     },
 
+    // Reflect the last loaded page in the address bar (deep-link / back button),
+    // preserving the existing query and history.state and without leaking
+    // section_id. Never walks the page number backwards.
+    syncAddress(wrapper, pageParam) {
+      const page = Math.max(1, (wrapper.__paginatePage || 2) - 1);
+      const address = new URLSearchParams(window.location.search);
+      if ((parseInt(address.get(pageParam), 10) || 1) >= page) return;
+      address.set(pageParam, page);
+      replaceUrl(`${window.location.pathname}?${address}`);
+    },
+
+    // Grow the list to at least `want` items, drawing on the same buffer a click
+    // would. Used when a back navigation has to catch up with what the shopper
+    // had already loaded — the URL's page number can lag behind the item count
+    // in batch mode, where a click is served from the buffer alone.
+    async loadUpTo(wrapper, want) {
+      const list = wrapper.querySelector('[li-render-paginate="list"]');
+      const { pageParam } = this.config(wrapper);
+      if (!list || !(want > wrapper.__paginateLoaded)) return;
+
+      emit('liquiflow:before-render', { type: 'paginate' });
+      emit('liquiflow:paginate-before-render', { page: wrapper.__paginatePage, mode: 'restore-scroll' });
+
+      const button = wrapper.querySelector('[li-render-paginate="button"]');
+      try {
+        let last = null;
+        let added = 0;
+        while (wrapper.__paginateLoaded < want && !wrapper.__paginateDone) {
+          const short = want - wrapper.__paginateLoaded;
+          last = (await this.fill(wrapper, short)) || last;
+          const moved = this.drain(wrapper, list, short);
+          if (!moved) break;
+          added += moved;
+        }
+
+        if (button && wrapper.__paginateDone && !wrapper.__paginateBuffer.length) button.style.display = 'none';
+
+        // The before-render above is a promise to listeners that may be holding
+        // the list back, so the rendered event follows even when nothing came in.
+        if (added) {
+          this.updateCount(wrapper, wrapper.__paginateLoaded, last?.newWrapper?.querySelector('[li-render-paginate="total"]')?.value);
+          this.syncAddress(wrapper, pageParam);
+          if (last?.doc) syncTargets(last.doc);
+        }
+        emit('liquiflow:paginate-rendered', { mode: 'restore-scroll', added, loaded: wrapper.__paginateLoaded });
+        if (added) emit('liquiflow:sections-rendered', { url: last?.url, type: 'paginate' });
+      } catch (error) {
+        if (error.name !== 'AbortError') console.error('[liquiflow]', error.message || error);
+      }
+    },
+
     async loadMore(wrapper, button) {
       const list = wrapper.querySelector('[li-render-paginate="list"]');
       const { sectionId, pageParam, batch } = this.config(wrapper);
@@ -744,12 +823,9 @@
 
         if (added) {
           this.updateCount(wrapper, wrapper.__paginateLoaded, newWrapper?.querySelector('[li-render-paginate="total"]')?.value);
-
-          // Reflect the last fetched page in the address bar (deep-link / back
-          // button), preserving existing query and without leaking section_id.
-          const address = new URLSearchParams(window.location.search);
-          address.set(pageParam, wrapper.__paginatePage - 1);
-          history.replaceState(null, '', `${window.location.pathname}?${address}`);
+          this.syncAddress(wrapper, pageParam);
+          // From here on a back navigation would land in a page-one document.
+          ScrollRestore.stamp();
 
           if (doc) syncTargets(doc);
           emit('liquiflow:paginate-rendered', { url, mode: 'load-more', added });
@@ -864,7 +940,7 @@
       if (!href) return;
       const parsed = new URL(href, window.location.origin);
       parsed.searchParams.set('section_id', sectionId);
-      history.replaceState(null, '', href);
+      replaceUrl(href);
       renderSection({
         url: parsed.toString(),
         wrapperSelector: this.wrapperSelector,
@@ -898,24 +974,45 @@
         }
       });
 
-      // A new result set means the accumulated pages no longer apply.
+      // A new result set means the accumulated pages no longer apply. A wrapper
+      // whose first render had no list (an empty result) was never initialised;
+      // the first result that brings a list initialises it, so its first view
+      // is balanced like any other.
       document.addEventListener('liquiflow:filter-rendered', () => {
         document.querySelectorAll(this.wrapperSelector).forEach((w) => {
           if (w.__paginateInit) this.reset(w);
+          else this.init(w);
         });
       });
+
+      // Last moment at which the reading position can still be read — fires on
+      // link clicks, back/forward and when the page enters the bfcache.
+      window.addEventListener('pagehide', () => ScrollRestore.save());
     },
 
-    init(wrapper) {
+    // A batched address past the last page renders no list at all. Reload it as
+    // page one: history.state survives a reload, so the scroll restore still
+    // tops the list up to what the shopper had and takes them back to it.
+    recover(pageParam) {
+      const address = new URLSearchParams(window.location.search);
+      address.delete(pageParam);
+      const query = address.toString();
+      replaceUrl(window.location.pathname + (query ? `?${query}` : '') + window.location.hash);
+      window.location.reload();
+    },
+
+    async init(wrapper) {
       this.wire();
       const list = wrapper.querySelector('[li-render-paginate="list"]');
       const { sectionId, pageParam, batch } = this.config(wrapper);
+      const currentPage = parseInt(new URLSearchParams(window.location.search).get(pageParam), 10) || 1;
+      // Written by versions before 2.2.2, or a stale link / a collection that shrank.
+      if (!list && batch && currentPage > 1) return this.recover(pageParam);
       if (!sectionId || !list) return warn('[paginate] Missing section id or list element.');
       if (wrapper.__paginateInit) return;
       wrapper.__paginateInit = true;
 
       // Seed page state from the URL; kept on the wrapper across re-renders.
-      const currentPage = parseInt(new URLSearchParams(window.location.search).get(pageParam), 10) || 1;
       wrapper.__paginatePage = currentPage + 1;
       wrapper.__paginateLoaded = list.querySelectorAll(this.itemSelector).length;
       wrapper.__paginateBuffer = [];
@@ -923,10 +1020,202 @@
 
       // Deep-link / reload to page N: restore the earlier pages that Shopify
       // didn't render, so the full accumulated list is shown.
-      if (currentPage > 1) this.restore(wrapper, currentPage);
-      else if (batch) this.balance(wrapper, list, batch);
+      if (currentPage > 1) {
+        ScrollRestore.stamp();
+        await this.restore(wrapper, currentPage);
+      } else if (batch) {
+        await this.balance(wrapper, list, batch);
+      }
+
+      // The initial view is final — hand over to the scroll restore, which tops
+      // the list up further if the shopper had loaded more than the URL says.
+      ScrollRestore.settle(wrapper);
     },
   };
+
+  /* ================================================================== *
+   *  Scroll restore (returning to an accumulated load-more view)
+   *
+   *  Load-more grows the document far beyond what the server renders for
+   *  the URL. Click a product, come back, and the browser restores a
+   *  scroll offset that belonged to that tall document — in the freshly
+   *  rendered (much shorter) one it clamps to the maximum, which is why
+   *  the shopper lands in the footer.
+   *
+   *  So the position is parked before leaving, scroll restoration is taken
+   *  off the browser, and re-applied here once the items are back — held
+   *  against an item, not a pixel offset, because images and fonts keep
+   *  shifting the layout for a while after the first paint.
+   *
+   *  Only entries that actually accumulated pages are stamped (see
+   *  `stamp`), so ordinary pages keep the browser's native behaviour.
+   * ================================================================== */
+
+  const ScrollRestore = {
+    prefix: 'liquiflow:scroll:',
+    limit: 10,          // stored entries kept (one per visited history entry)
+    entryKey: null,     // id of this history entry, kept in history.state
+    pending: null,      // position saved before this entry was left
+    settled: false,     // the list is back — safe to move the viewport
+    ready: new Set(),   // indexes of the wrappers that have finished restoring
+    browserMode: null,  // the browser's own scrollRestoration, put back on release
+
+    read(key) {
+      try { return JSON.parse(sessionStorage.getItem(this.prefix + key) || 'null'); }
+      catch (error) { return null; }
+    },
+
+    write(key, payload) {
+      try {
+        sessionStorage.setItem(this.prefix + key, JSON.stringify(payload));
+        this.prune();
+      } catch (error) { warn('[scroll] Could not store the position:', error.message || error); }
+    },
+
+    // Every visited entry leaves a record behind; keep the newest few.
+    prune() {
+      let keys = [];
+      try { keys = Object.keys(sessionStorage).filter((k) => k.startsWith(this.prefix)); }
+      catch (error) { return; }
+      if (keys.length <= this.limit) return;
+      keys
+        .map((k) => ({ k, ts: this.read(k.slice(this.prefix.length))?.ts || 0 }))
+        .sort((a, b) => a.ts - b.ts)
+        .slice(0, keys.length - this.limit)
+        .forEach(({ k }) => { try { sessionStorage.removeItem(k); } catch (error) { /* ignore */ } });
+    },
+
+    // Mark this history entry as one whose DOM was grown by JS. Called as soon
+    // as that happens, while replaceState is safe — during `pagehide` it is not.
+    stamp() {
+      if (this.entryKey) return;
+      this.entryKey = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+      history.replaceState({ ...history.state, liquiflowScroll: this.entryKey }, '', window.location.href);
+    },
+
+    /* --- Leaving ---------------------------------------------------- */
+
+    // The topmost item still in the viewport plus its distance from the top: an
+    // item is findable again after a re-render, a pixel offset is not.
+    anchorIn(wrapper, index) {
+      const list = wrapper.querySelector('[li-render-paginate="list"]');
+      const items = list ? [...list.querySelectorAll(Pagination.itemSelector)] : [];
+      if (!items.length) return null;
+
+      let found = items.findIndex((item) => item.getBoundingClientRect().bottom > 0);
+      if (found < 0) found = items.length - 1; // shopper was past the list (a negative offset)
+      const top = items[found].getBoundingClientRect().top;
+      if (top > window.innerHeight) return null; // list never reached — a plain offset will do
+      return { wrapper: index, key: this.itemKey(items[found]), index: found, offset: top };
+    },
+
+    itemKey(item) {
+      return item.id || item.getAttribute('li-render-key')
+        || item.querySelector('a[href]')?.getAttribute('href') || '';
+    },
+
+    save() {
+      // Leaving while a restore is still pending (the shopper has not touched
+      // the page yet, e.g. a recovery reload) keeps the stored position; the
+      // half-restored view would overwrite it.
+      if (!config.restoreScroll || !this.entryKey || this.pending) return;
+
+      const wrappers = [...document.querySelectorAll(Pagination.wrapperSelector)];
+      const payload = {
+        ts: Date.now(),
+        scrollY: window.scrollY,
+        // How much was loaded per wrapper, by document order.
+        wrappers: wrappers.map((w) => ({ loaded: w.__paginateLoaded || 0 })),
+        anchor: null,
+      };
+      wrappers.some((wrapper, index) => {
+        payload.anchor = this.anchorIn(wrapper, index);
+        return !!payload.anchor;
+      });
+      this.write(this.entryKey, payload);
+    },
+
+    /* --- Coming back ------------------------------------------------ */
+
+    // Runs at script evaluation: the browser restores its offset around the
+    // first paint, so "manual" has to be set before that, not on DOMContentLoaded.
+    adopt() {
+      const key = history.state && history.state.liquiflowScroll;
+      if (!key) return;
+      this.entryKey = key;
+
+      const payload = this.read(key);
+      if (!payload) return;
+      this.pending = payload;
+      this.browserMode = history.scrollRestoration;
+      try { history.scrollRestoration = 'manual'; } catch (error) { /* unsupported */ }
+      this.hold();
+    },
+
+    // Pagination reports a wrapper whose initial view is complete: top it up to
+    // what the shopper had, then take the viewport there.
+    async settle(wrapper) {
+      if (!this.pending) return;
+      const wrappers = [...document.querySelectorAll(Pagination.wrapperSelector)];
+      const index = wrappers.indexOf(wrapper);
+      const want = this.pending.wrappers?.[index]?.loaded || 0;
+      if (want > (wrapper.__paginateLoaded || 0)) await Pagination.loadUpTo(wrapper, want);
+      if (!this.pending) return; // released while fetching (the shopper took over)
+
+      // Move only once the list holding the anchor is complete — with several
+      // paginated sections on a page the others may still be fetching.
+      this.ready.add(index);
+      const anchored = this.pending.anchor?.wrapper;
+      this.settled = anchored != null ? this.ready.has(anchored) : this.ready.size >= wrappers.length;
+      this.apply();
+    },
+
+    apply() {
+      if (!this.pending || !this.settled) return;
+      if (!config.restoreScroll) return this.release(); // switched off after load
+
+      const { anchor, scrollY } = this.pending;
+      let top = null;
+
+      if (anchor) {
+        const wrapper = document.querySelectorAll(Pagination.wrapperSelector)[anchor.wrapper];
+        const list = wrapper?.querySelector('[li-render-paginate="list"]');
+        const items = list ? [...list.querySelectorAll(Pagination.itemSelector)] : [];
+        const item = (anchor.key && items.find((el) => this.itemKey(el) === anchor.key)) || items[anchor.index];
+        if (item) top = item.getBoundingClientRect().top + window.scrollY - anchor.offset;
+      }
+      if (top == null) top = scrollY;
+      if (!Number.isFinite(top)) return;
+
+      top = Math.max(0, top);
+      if (Math.abs(window.scrollY - top) > 1) window.scrollTo(0, top);
+    },
+
+    // Re-assert the position while late images and fonts shift the layout — and
+    // stop the moment the shopper takes over, so this can never fight them.
+    hold() {
+      const stop = () => this.release();
+      ['wheel', 'touchstart', 'keydown', 'pointerdown'].forEach((type) => {
+        window.addEventListener(type, stop, { passive: true, once: true });
+      });
+
+      [0, 60, 160, 320, 640, 1000, 1600].forEach((delay) => window.setTimeout(() => this.apply(), delay));
+      window.addEventListener('load', () => this.apply(), { once: true });
+      window.setTimeout(stop, 5000); // slow network: give up rather than jump much later
+    },
+
+    // Hand scrolling back to the browser: this entry may be revisited from the
+    // bfcache, where the DOM is intact and native restoration is the right thing.
+    release() {
+      if (!this.pending) return;
+      this.pending = null;
+      try { history.scrollRestoration = this.browserMode || 'auto'; } catch (error) { /* unsupported */ }
+      try { sessionStorage.removeItem(this.prefix + this.entryKey); } catch (error) { /* ignore */ }
+    },
+  };
+
+  // Before the first paint — see `adopt`.
+  if (config.restoreScroll) ScrollRestore.adopt();
 
   /* ================================================================== *
    *  Product module (option-based rendering for high-variant products)
@@ -1081,7 +1370,7 @@
         if (variantId) {
           const current = new URL(window.location.href);
           current.searchParams.set('variant', variantId);
-          history.replaceState(null, '', current.toString());
+          replaceUrl(current.toString());
         }
 
         if (control?.id) document.getElementById(control.id)?.focus();
@@ -1117,7 +1406,8 @@
     refresh: boot,
     product: Product,
     pagination: Pagination,
-    _internal: { morph, debounce, getSectionId, nextSignal },
+    scrollRestore: ScrollRestore,
+    _internal: { morph, debounce, getSectionId, nextSignal, replaceUrl },
   };
 
   window.liquiflowRenderer = liquiflowRenderer;

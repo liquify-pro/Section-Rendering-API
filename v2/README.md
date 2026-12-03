@@ -16,7 +16,7 @@ It self-initialises on `DOMContentLoaded` and re-initialises sections on
 
 ```js
 window.liquiflow = {
-  version,                       // "2.1.0"
+  version,                       // "2.3.0"
   config,                        // global defaults (see below)
   state: { filters: { … } },     // active filters per section id
   cache,                         // in-memory result cache (LRU)
@@ -24,6 +24,7 @@ window.liquiflow = {
   render(opts),                  // programmatic renderSection call
   refresh(),                     // re-scan the DOM and init new wrappers
   product, pagination,           // the modules, for inspection in the console
+  scrollRestore,                 // back-navigation position keeper
 }
 ```
 
@@ -36,6 +37,7 @@ window.liquiflow = {
 | `inputDebounce`  | `300`                                                            | Debounce (ms) for text inputs                        |
 | `cacheLimit`     | `50`                                                             | Max number of cached section responses               |
 | `reservedParams` | `['q','type','options[prefix]','options[unavailable_products]']` | Params kept when clearing all filters                |
+| `restoreScroll`  | `true`                                                           | Restore the reading position on back navigation      |
 
 ---
 
@@ -50,6 +52,7 @@ type-specific one, so listeners can scope to a phase and/or a module.
 | `liquiflow:{type}-before-render`           | Before a fetch, per module: `filter` / `search` / `recommended` / `paginate` |
 | `liquiflow:sections-rendered`              | After every successful DOM swap (generic)                                    |
 | `liquiflow:{type}-rendered`                | After a render, per module: `filter` / `search` / `recommended` / `paginate` |
+| `liquiflow:paginate-buffered`              | After a fetched page was added to a batch buffer (see "Fixed batch size")    |
 | `liquiflow:before-product-sections-render` | Before a product option render                                               |
 | `liquiflow:product-sections-rendered`      | After a product option render                                                |
 
@@ -231,6 +234,13 @@ back/forward and deep links work); changing a filter clears `page` again. On a
 reload/deep-link to `?page=N`, Shopify renders only page N, so on init the module
 fetches pages `1..N-1` and prepends them — the full accumulated range is restored.
 
+A fetched page without items lies past the end (the theme still rendered the
+button) and only ends the source — it is never written into the address. An
+address past the end found on load in batch mode (a stale link, a collection that
+shrank since) renders no list at all, so the module reloads it as page one;
+`history.state` survives that reload, and the scroll restore below tops the list
+up again.
+
 ### Fixed batch size (`li-render-paginate-batch`)
 
 A Shopify page holds N **products**, but a section may expand each product into a
@@ -271,12 +281,65 @@ children of the list are counted, one child = one cell.
 > The batch is a **count of items**, not a guarantee about which products they come
 > from. A single product's tiles can straddle two batches.
 
+**Reordering the buffer.** After each fetched page has been added to the buffer the
+module fires `liquiflow:paginate-buffered` — synchronously, before it decides
+whether a full batch is there. `detail` holds `wrapper`, `items` (the nodes just
+added), `buffer` (the live buffer array, next item first) and `done` (the source is
+exhausted). A listener may reorder `buffer` in place or take items out of it to hand
+them back on a later event; the module keeps fetching until a full batch is left.
+Once more with `items: []` when a page turns out to be empty, so held items can be
+returned before the last batch.
+
 **State and filters.** The page counter, the buffer and the loaded count live on the
 wrapper element, so they survive a re-render (which swaps `innerHTML` but keeps the
 node) and reparenting into a drawer. Because a filter or sort produces a new result
 set, the module listens for `liquiflow:filter-rendered` and resets that state — the
 next click starts from page 2 of the new result set rather than continuing the old
-one.
+one. A wrapper that first rendered without a list (an empty result, e.g. a filter
+URL without matches) is initialised by the first filter render that brings one, so
+its first view is balanced to the batch as well.
+
+### Back navigation (returning from a product)
+
+Load a few pages, open a product, press back — and without help the shopper lands in
+the footer. The browser saved a scroll offset that belonged to the accumulated
+document (say 4800 px), but the URL renders a much shorter one, so the offset is
+clamped to that document's maximum: the very bottom.
+
+The module handles this itself, no markup needed:
+
+1. **On leaving** (`pagehide`) the position is stored in `sessionStorage` — keyed to
+   the history entry, not the URL, so two entries for the same collection stay apart.
+   What is stored is the **topmost item still in the viewport** plus its distance
+   from the top of it, and how many items each wrapper had loaded.
+2. **On returning** scroll restoration is taken off the browser
+   (`history.scrollRestoration = 'manual'`, set before the first paint), the pages
+   are restored as described above, and the list is topped up to the stored item
+   count — in batch mode the URL's page number can lag behind what was on screen.
+3. **Then** the viewport is moved so that the stored item sits where it sat before,
+   and re-asserted a few times over the next second: late images and web fonts keep
+   shifting the layout, and a pixel offset taken at first paint would drift.
+
+An **item**, rather than an offset, is the anchor because it survives a changed page
+size, a re-render and a slightly different item count. The shopper returns to the
+product they were looking at, not to a number that means something else now.
+
+Restoration **stops the instant the shopper acts** — a wheel, a touch, a key or a
+pointer press hands scrolling straight back to the browser (and after five seconds
+regardless), so it can never fight someone who has started reading. Then
+`scrollRestoration` is set back to `auto`, because the same entry may next be served
+from the bfcache, where the DOM is intact and the browser gets it right on its own.
+
+Only entries whose DOM actually grew are marked (a `liquiflowScroll` id in
+`history.state`) — an ordinary first-page visit keeps the browser's native behaviour
+untouched. The top-up fires `liquiflow:paginate-before-render` and
+`liquiflow:paginate-rendered` with `detail.mode === 'restore-scroll'` — the rendered
+event always follows, with `detail.added: 0` when nothing came in, so a listener that
+holds the list back on the first one can rely on the second.
+
+Set `liquiflowRenderer.config.restoreScroll = false` to switch it off. Note that all
+`replaceState` calls in the library preserve `history.state`, so theme code may keep
+its own keys there.
 
 **Hiding the button on the last page.** The decision is made in JS, but the signal
 comes from your Liquid: the module hides the button when the fetched response no
